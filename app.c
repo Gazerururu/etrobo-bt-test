@@ -9,6 +9,7 @@
 #include <spike/pup/ultrasonicsensor.h> // pup_ultrasonic_sensor_get_device/distance（超音波センサーAPI）
 #include <spike/pup/forcesensor.h>      // pup_force_sensor_get_device/touched（フォース（タッチ）センサーAPI）
 #include <spike/hub/imu.h>         // hub_imu_init/get_angular_velocity（ハブ内蔵IMU API）
+#include <spike/hub/button.h>      // hub_button_is_pressed（ハブ内蔵ボタンAPI）
 #include <serial/serial.h>         // serial_opn_por, SIO_BLUETOOTH_PORTID などシリアルポート操作API
 #include <serial/newlib.h>         // serial_open_newlib_file（シリアルポートをFILE*として扱えるようにする）
 #include <syssvc/serial.h>         // シリアルサービス関連の定義
@@ -30,6 +31,17 @@ static FILE *fp;                        // Bluetoothシリアルポートを指�
 // IMU角速度を積分して得られる姿勢角[度]（x/y/z軸）。
 // imu_integrate_taskが書き込み、sensor_send_taskが読み出す（両タスクからloc_cpu/unl_cpuで保護してアクセスする）。
 static float imu_angle[3] = {0.0f, 0.0f, 0.0f};
+
+// センサー送信モード。ハブ中央ボタンが押されるたびに反射光→HSV→RGB→反射光…の順に切り替わる。
+typedef enum {
+  SENSOR_MODE_REFLECTION = 0, // 反射光
+  SENSOR_MODE_HSV,            // HSV
+  SENSOR_MODE_RGB,            // RGB
+  SENSOR_MODE_NUM              // モード数（切り替えの剰余演算に使用）
+} sensor_mode_t;
+
+// imu_integrate_taskが書き込み、sensor_send_taskが読み出す（両タスクからloc_cpu/unl_cpuで保護してアクセスする）。
+static sensor_mode_t sensor_mode = SENSOR_MODE_REFLECTION;
 
 /**
  * @brief メインタスク。起動時にカーネルから一度だけ呼び出される。
@@ -98,11 +110,17 @@ void main_task(intptr_t unused) {
 
 /**
  * @brief センサー値送信タスク。SENSOR_SEND_TASK_CYCにより500msごとに起動される。
- *        カラーセンサーの反射光と超音波センサーの距離を読み取り、CSV形式でBluetooth経由に送信する。
+ *        カラーセンサーの値（反射光/HSV/RGBのいずれか、現在のsensor_modeによる）と
+ *        超音波センサーの距離を読み取り、CSV形式でBluetooth経由に送信する。
  * @param unused カーネルから渡される拡張情報（このタスクでは未使用）
  */
 void sensor_send_task(intptr_t unused) {
-  int reflection = pup_color_sensor_reflection(color_sensor);       // 反射光（%）
+  // imu_integrate_taskが切り替え中のモードを、割り込み禁止区間でコピーして取得する
+  sensor_mode_t mode;
+  loc_cpu();
+  mode = sensor_mode;
+  unl_cpu();
+
   int distance = pup_ultrasonic_sensor_distance(ultrasonic_sensor); // 距離（mm）
 
   // imu_integrate_taskが更新中の姿勢角を、割り込み禁止区間で一括コピーして取得する
@@ -113,9 +131,28 @@ void sensor_send_task(intptr_t unused) {
   angle[2] = imu_angle[2];
   unl_cpu();
 
-  // "REF:反射光,DIST:距離\n" という、どちらの値かラベル付きの文字列をBluetooth経由で送信
-  fprintf(fp, "Reflection:%d, Distance:%d, AngleX:%.2f, AngleY:%.2f, AngleZ:%.2f\n",
-          reflection, distance, angle[0], angle[1], angle[2]);
+  // モードに応じてカラーセンサーの値を切り替えつつ、ラベル付きの文字列をBluetooth経由で送信
+  switch (mode) {
+    case SENSOR_MODE_HSV: {
+      pup_color_hsv_t hsv = pup_color_sensor_hsv(color_sensor, true); // 表面のHSV値
+      fprintf(fp, "H:%d, S:%d, V:%d, Distance:%d, AngleX:%.2f, AngleY:%.2f, AngleZ:%.2f\n",
+              hsv.h, hsv.s, hsv.v, distance, angle[0], angle[1], angle[2]);
+      break;
+    }
+    case SENSOR_MODE_RGB: {
+      pup_color_rgb_t rgb = pup_color_sensor_rgb(color_sensor); // 生のRGB値（各10ビット）
+      fprintf(fp, "R:%d, G:%d, B:%d, Distance:%d, AngleX:%.2f, AngleY:%.2f, AngleZ:%.2f\n",
+              rgb.r, rgb.g, rgb.b, distance, angle[0], angle[1], angle[2]);
+      break;
+    }
+    case SENSOR_MODE_REFLECTION:
+    default: {
+      int reflection = pup_color_sensor_reflection(color_sensor); // 反射光（%）
+      fprintf(fp, "Reflection:%d, Distance:%d, AngleX:%.2f, AngleY:%.2f, AngleZ:%.2f\n",
+              reflection, distance, angle[0], angle[1], angle[2]);
+      break;
+    }
+  }
   fflush(fp); // バッファに溜まったデータを即座に送信する
 
   /* タスク終了（次回の周期起動まで休止） */
@@ -127,9 +164,23 @@ void sensor_send_task(intptr_t unused) {
  *        角速度を読み取り、周期(dt)を掛けてimu_angleに積算することで姿勢角を求める。
  *        センサー値送信タスクよりも高い頻度で動かすことで積分精度を高めている。
  *        タッチセンサーが押されている間はimu_angleを0にリセットする。
+ *        また、ハブ中央ボタンが押された瞬間にsensor_modeを切り替える。
  * @param unused カーネルから渡される拡張情報（このタスクでは未使用）
  */
 void imu_integrate_task(intptr_t unused) {
+  // ハブ中央ボタンの押下エッジ（前回未押下→今回押下）を検出してモードを切り替える。
+  // center_button_pressed_prevはこのタスク内でのみ参照する前回値なので保護不要。
+  static bool center_button_pressed_prev = false;
+  hub_button_t pressed;
+  hub_button_is_pressed(&pressed);
+  bool center_button_pressed = (pressed & HUB_BUTTON_CENTER) != 0;
+  if (center_button_pressed && !center_button_pressed_prev) {
+    loc_cpu();
+    sensor_mode = (sensor_mode + 1) % SENSOR_MODE_NUM;
+    unl_cpu();
+  }
+  center_button_pressed_prev = center_button_pressed;
+
   if (pup_force_sensor_touched(touch_sensor)) {
     // タッチセンサーが押されたら積分値をリセットする
     loc_cpu();
