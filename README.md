@@ -1,4 +1,4 @@
-# bt_test
+# etrobo-sensor-logging
 
 SPIKE-RT (Pybricks) ハブのセンサー値をBluetoothでリアルタイム送信するためのデバッグ用リポジトリです。
 
