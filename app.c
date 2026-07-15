@@ -7,6 +7,8 @@
 #include <spike/hub/system.h>      // hub_system_shutdown（ハブをシャットダウンする）
 #include <spike/pup/colorsensor.h>      // pup_color_sensor_get_device/reflection（カラーセンサーAPI）
 #include <spike/pup/ultrasonicsensor.h> // pup_ultrasonic_sensor_get_device/distance（超音波センサーAPI）
+#include <spike/pup/forcesensor.h>      // pup_force_sensor_get_device/touched（フォース（タッチ）センサーAPI）
+#include <spike/hub/imu.h>         // hub_imu_init/get_angular_velocity（ハブ内蔵IMU API）
 #include <serial/serial.h>         // serial_opn_por, SIO_BLUETOOTH_PORTID などシリアルポート操作API
 #include <serial/newlib.h>         // serial_open_newlib_file（シリアルポートをFILE*として扱えるようにする）
 #include <syssvc/serial.h>         // シリアルサービス関連の定義
@@ -16,12 +18,18 @@
 
 /* センサーポートの定義 */
 static const pbio_port_id_t
+  touch_sensor_port      = PBIO_PORT_ID_D, // etrobo2026のForceSensorと同じポートに合わせる
   color_sensor_port      = PBIO_PORT_ID_E,
   ultrasonic_sensor_port = PBIO_PORT_ID_F;
 
+static pup_device_t *touch_sensor;      // タッチ（フォース）センサーのデバイスポインタ
 static pup_device_t *color_sensor;      // カラーセンサーのデバイスポインタ
 static pup_device_t *ultrasonic_sensor; // 超音波センサーのデバイスポインタ
 static FILE *fp;                        // Bluetoothシリアルポートを指すFILE*（sensor_send_taskからも使用）
+
+// IMU角速度を積分して得られる姿勢角[度]（x/y/z軸）。
+// imu_integrate_taskが書き込み、sensor_send_taskが読み出す（両タスクからloc_cpu/unl_cpuで保護してアクセスする）。
+static float imu_angle[3] = {0.0f, 0.0f, 0.0f};
 
 /**
  * @brief メインタスク。起動時にカーネルから一度だけ呼び出される。
@@ -53,15 +61,33 @@ void main_task(intptr_t unused) {
   }
 
   // センサーデバイスの取得
+  touch_sensor = pup_force_sensor_get_device(touch_sensor_port);
   color_sensor = pup_color_sensor_get_device(color_sensor_port);
   ultrasonic_sensor = pup_ultrasonic_sensor_get_device(ultrasonic_sensor_port);
-  if (color_sensor == NULL || ultrasonic_sensor == NULL) {
+  if (touch_sensor == NULL || color_sensor == NULL || ultrasonic_sensor == NULL) {
     // センサーが接続されていない場合はエラー表示して停止する
     beep();                                       // 失敗を知らせるビープ音
     hub_display_text_scroll("SENSOR NOT FOUND", 100); // LEDに"SENSOR NOT FOUND"をスクロール表示
     dly_tsk(5*1000*1000);                          // 5秒待機（表示を読ませるため）
     hub_system_shutdown();                         // ハブをシャットダウン
   }
+
+  // IMUドライバの初期化
+  if (hub_imu_init() != PBIO_SUCCESS) {
+    // 初期化に失敗した場合はエラー表示して停止する
+    beep();                                      // 失敗を知らせるビープ音
+    hub_display_text_scroll("IMU INIT FAILED", 100); // LEDに"IMU INIT FAILED"をスクロール表示
+    dly_tsk(5*1000*1000);                         // 5秒待機（表示を読ませるため）
+    hub_system_shutdown();                        // ハブをシャットダウン
+  }
+
+  // IMUモジュールが使用可能になるまで待機する（静止判定などの準備期間）
+  while (!hub_imu_is_ready()) {
+    dly_tsk(100*1000); // 100ms間隔でチェック
+  }
+
+  // IMU角度積分タスクの周期起動を開始する（10ms周期でimu_integrate_taskが呼ばれる）
+  sta_cyc(IMU_INTEGRATE_TASK_CYC);
 
   // センサー値送信タスクの周期起動を開始する（以降は500ms周期でsensor_send_taskが呼ばれる）
   sta_cyc(SENSOR_SEND_TASK_CYC);
@@ -79,9 +105,52 @@ void sensor_send_task(intptr_t unused) {
   int reflection = pup_color_sensor_reflection(color_sensor);       // 反射光（%）
   int distance = pup_ultrasonic_sensor_distance(ultrasonic_sensor); // 距離（mm）
 
+  // imu_integrate_taskが更新中の姿勢角を、割り込み禁止区間で一括コピーして取得する
+  float angle[3];
+  loc_cpu();
+  angle[0] = imu_angle[0];
+  angle[1] = imu_angle[1];
+  angle[2] = imu_angle[2];
+  unl_cpu();
+
   // "REF:反射光,DIST:距離\n" という、どちらの値かラベル付きの文字列をBluetooth経由で送信
-  fprintf(fp, "Reflection:%d, Distance:%d\n", reflection, distance);
+  fprintf(fp, "Reflection:%d, Distance:%d, AngleX:%.2f, AngleY:%.2f, AngleZ:%.2f\n",
+          reflection, distance, angle[0], angle[1], angle[2]);
   fflush(fp); // バッファに溜まったデータを即座に送信する
+
+  /* タスク終了（次回の周期起動まで休止） */
+  ext_tsk();
+}
+
+/**
+ * @brief IMU角度積分タスク。IMU_INTEGRATE_TASK_CYCにより10msごとに起動される。
+ *        角速度を読み取り、周期(dt)を掛けてimu_angleに積算することで姿勢角を求める。
+ *        センサー値送信タスクよりも高い頻度で動かすことで積分精度を高めている。
+ *        タッチセンサーが押されている間はimu_angleを0にリセットする。
+ * @param unused カーネルから渡される拡張情報（このタスクでは未使用）
+ */
+void imu_integrate_task(intptr_t unused) {
+  if (pup_force_sensor_touched(touch_sensor)) {
+    // タッチセンサーが押されたら積分値をリセットする
+    loc_cpu();
+    imu_angle[0] = 0.0f;
+    imu_angle[1] = 0.0f;
+    imu_angle[2] = 0.0f;
+    unl_cpu();
+
+    /* タスク終了（次回の周期起動まで休止） */
+    ext_tsk();
+  }
+
+  float angv[3]; // x/y/z軸の角速度[°/s]
+  hub_imu_get_angular_velocity(angv);
+
+  // 角速度[°/s] × 周期[s] を加算し、姿勢角[°]として積算する
+  loc_cpu();
+  imu_angle[0] += angv[0] * IMU_INTEGRATE_DT_SEC;
+  imu_angle[1] += angv[1] * IMU_INTEGRATE_DT_SEC;
+  imu_angle[2] += angv[2] * IMU_INTEGRATE_DT_SEC;
+  unl_cpu();
 
   /* タスク終了（次回の周期起動まで休止） */
   ext_tsk();
