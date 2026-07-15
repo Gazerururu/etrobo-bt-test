@@ -72,7 +72,7 @@ void main_task(intptr_t unused) {
 
 /**
  * @brief センサー値送信タスク。SENSOR_SEND_TASK_CYCにより500msごとに起動される。
- *        カラーセンサーの反射光と超音波センサーの距離を読み取り、ラベル付きの文字列でBluetooth経由に送信する。
+ *        カラーセンサーの反射光と超音波センサーの距離を読み取り、CSV形式でBluetooth経由に送信する。
  * @param unused カーネルから渡される拡張情報（このタスクでは未使用）
  */
 void sensor_send_task(intptr_t unused) {
@@ -80,7 +80,7 @@ void sensor_send_task(intptr_t unused) {
   int distance = pup_ultrasonic_sensor_distance(ultrasonic_sensor); // 距離（mm）
 
   // "REF:反射光,DIST:距離\n" という、どちらの値かラベル付きの文字列をBluetooth経由で送信
-  fprintf(fp, "REF:%d,DIST:%d\n", reflection, distance);
+  fprintf(fp, "Reflection:%d, Distance:%d\n", reflection, distance);
   fflush(fp); // バッファに溜まったデータを即座に送信する
 
   /* タスク終了（次回の周期起動まで休止） */
