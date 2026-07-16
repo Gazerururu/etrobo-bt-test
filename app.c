@@ -32,6 +32,10 @@ static FILE *fp;                        // Bluetoothシリアルポートを指�
 // imu_integrate_taskが書き込み、sensor_send_taskが読み出す（両タスクからloc_cpu/unl_cpuで保護してアクセスする）。
 static float imu_angle[3] = {0.0f, 0.0f, 0.0f};
 
+// ET-ROBOと同じ、実機ハブのy軸まわり38.4184度の傾斜補正係数。
+static const float HUB_TILT_COS = 0.7834934f;
+static const float HUB_TILT_SIN = 0.6214001f;
+
 // センサー送信モード。ハブ中央ボタンが押されるたびに反射光→HSV→RGB→反射光…の順に切り替わる。
 typedef enum {
   SENSOR_MODE_REFLECTION = 0, // 反射光
@@ -111,7 +115,7 @@ void main_task(intptr_t unused) {
 /**
  * @brief センサー値送信タスク。SENSOR_SEND_TASK_CYCにより500msごとに起動される。
  *        カラーセンサーの値（反射光/HSV/RGBのいずれか、現在のsensor_modeによる）と
- *        超音波センサーの距離を読み取り、CSV形式でBluetooth経由に送信する。
+ *        超音波センサーの距離、IMUの姿勢角と各軸の加速度をCSV形式でBluetooth経由に送信する。
  * @param unused カーネルから渡される拡張情報（このタスクでは未使用）
  */
 void sensor_send_task(intptr_t unused) {
@@ -122,6 +126,8 @@ void sensor_send_task(intptr_t unused) {
   unl_cpu();
 
   int distance = pup_ultrasonic_sensor_distance(ultrasonic_sensor); // 距離（mm）
+  float acceleration[3]; // ハブ座標系におけるx/y/z軸の加速度[mm/s^2]
+  hub_imu_get_acceleration(acceleration);
 
   // imu_integrate_taskが更新中の姿勢角を、割り込み禁止区間で一括コピーして取得する
   float angle[3];
@@ -131,25 +137,31 @@ void sensor_send_task(intptr_t unused) {
   angle[2] = imu_angle[2];
   unl_cpu();
 
+  // 傾いたハブ座標系の角度をロボットの旋回軸へ射影する。
+  float corrected_angle_x = angle[0] * HUB_TILT_COS + angle[2] * HUB_TILT_SIN;
+
   // モードに応じてカラーセンサーの値を切り替えつつ、ラベル付きの文字列をBluetooth経由で送信
   switch (mode) {
     case SENSOR_MODE_HSV: {
       pup_color_hsv_t hsv = pup_color_sensor_hsv(color_sensor, true); // 表面のHSV値
-      fprintf(fp, "H:%d, S:%d, V:%d, Distance:%d, AngleX:%.2f, AngleY:%.2f, AngleZ:%.2f\n",
-              hsv.h, hsv.s, hsv.v, distance, angle[0], angle[1], angle[2]);
+      fprintf(fp, "H:%d, S:%d, V:%d, Distance:%d, AngleX:%.2f, AngleY:%.2f, AngleZ:%.2f, CorrectedAngleX:%.2f, AccelX:%.2f, AccelY:%.2f, AccelZ:%.2f\n",
+              hsv.h, hsv.s, hsv.v, distance, angle[0], angle[1], angle[2], corrected_angle_x,
+              acceleration[0], acceleration[1], acceleration[2]);
       break;
     }
     case SENSOR_MODE_RGB: {
       pup_color_rgb_t rgb = pup_color_sensor_rgb(color_sensor); // 生のRGB値（各10ビット）
-      fprintf(fp, "R:%d, G:%d, B:%d, Distance:%d, AngleX:%.2f, AngleY:%.2f, AngleZ:%.2f\n",
-              rgb.r, rgb.g, rgb.b, distance, angle[0], angle[1], angle[2]);
+      fprintf(fp, "R:%d, G:%d, B:%d, Distance:%d, AngleX:%.2f, AngleY:%.2f, AngleZ:%.2f, CorrectedAngleX:%.2f, AccelX:%.2f, AccelY:%.2f, AccelZ:%.2f\n",
+              rgb.r, rgb.g, rgb.b, distance, angle[0], angle[1], angle[2], corrected_angle_x,
+              acceleration[0], acceleration[1], acceleration[2]);
       break;
     }
     case SENSOR_MODE_REFLECTION:
     default: {
       int reflection = pup_color_sensor_reflection(color_sensor); // 反射光（%）
-      fprintf(fp, "Reflection:%d, Distance:%d, AngleX:%.2f, AngleY:%.2f, AngleZ:%.2f\n",
-              reflection, distance, angle[0], angle[1], angle[2]);
+      fprintf(fp, "Reflection:%d, Distance:%d, AngleX:%.2f, AngleY:%.2f, AngleZ:%.2f, CorrectedAngleX:%.2f, AccelX:%.2f, AccelY:%.2f, AccelZ:%.2f\n",
+              reflection, distance, angle[0], angle[1], angle[2], corrected_angle_x,
+              acceleration[0], acceleration[1], acceleration[2]);
       break;
     }
   }
