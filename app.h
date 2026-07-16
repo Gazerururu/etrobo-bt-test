@@ -2,20 +2,16 @@
 extern "C" {
 #endif
 
-
 #include <kernel.h>
+#include <spike/pup/colorsensor.h>
+#include <stdio.h>
 
 /* タスク優先度 */
 #define MAIN_PRIORITY          5 /* メインタスク */
-#define SENSOR_SEND_PRIORITY   6 /* センサー値送信タスク */
-#define IMU_INTEGRATE_PRIORITY 4 /* IMU角度積分タスク（高周期のため他より高優先度） */
+#define TRACER_PRIORITY        5 /* ライントレース制御＋50ms送信タスク（新規） */
 
 /* タスク周期の定義 */
-#define SENSOR_SEND_PERIOD   (500 * 1000) /* センサー値送信タスク:500msec周期 */
-#define IMU_INTEGRATE_PERIOD (10  * 1000) /* IMU角度積分タスク:10msec周期 */
-
-/* IMU角度積分タスクの周期を秒単位に換算したもの（積分計算用） */
-#define IMU_INTEGRATE_DT_SEC ((float)IMU_INTEGRATE_PERIOD / 1000000.0f)
+#define TRACER_PERIOD (50 * 1000) /* ライントレース制御周期。ET-ROBOのCONTROL_PERIODに合わせる */
 
 #ifndef STACK_SIZE
 #define STACK_SIZE      (4096)
@@ -24,8 +20,11 @@ extern "C" {
 #ifndef TOPPERS_MACRO_ONLY
 
 extern void main_task(intptr_t exinf);
-extern void sensor_send_task(intptr_t exinf);
-extern void imu_integrate_task(intptr_t exinf);
+extern void tracer_task(intptr_t exinf);
+
+extern pup_device_t *color_sensor;
+extern pup_device_t *touch_sensor;
+extern FILE *fp;
 
 #endif /* TOPPERS_MACRO_ONLY */
 
